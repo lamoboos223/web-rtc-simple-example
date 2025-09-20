@@ -1,0 +1,393 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Minimal WebRTC P2P</title>
+  <style>
+    body { font: 14px/1.3 system-ui, sans-serif; max-width: 600px; margin: 20px auto; }
+    input { padding:8px; width: 240px; }
+    button { padding:8px 12px; margin-right:6px; }
+    select { padding:8px; width: 240px; }
+    #audioStatus { color: #2196F3; }
+    #log { white-space: pre-wrap; background:#f6f6f6; padding:10px; border:1px solid #ddd; height:120px; overflow:auto;}
+  </style>
+</head>
+<body>
+  <h2>Minimal WebRTC P2P (Signaling via HTTP)</h2>
+
+  <div>
+    <input id="clientId" placeholder="Your client ID (e.g. client1)" />
+    <button id="registerBtn">Register</button>
+    <button id="refreshBtn" disabled>Refresh Clients</button>
+  </div>
+
+  <div>
+    <select id="clientList" disabled>
+      <option value="">Select client to call...</option>
+    </select>
+    <button id="callBtn" disabled>Call Selected Client</button>
+    <button id="hangupBtn" disabled>Hang Up</button>
+  </div>
+
+  <div style="text-align: center; margin: 20px 0;">
+    <h4 id="audioStatus">Audio Call Status: Ready</h4>
+  </div>
+
+
+  <h4>Log</h4>
+  <div id="log"></div>
+
+  <script>
+    const log = (...a)=>{ const el=document.getElementById('log'); el.textContent += a.join(' ')+'\n'; el.scrollTop = el.scrollHeight; };
+
+    const serverUrl = "http://localhost:8765";
+    let myClientId;
+    let currentCall = null; // { otherClient: string, isInitiator: boolean }
+    let pc;
+    let localStream;
+    let pollInterval;
+
+    const iceServers = [
+      // STUN servers (free) - help discover public IP
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+      
+      // TURN servers (relay traffic when direct connection fails)
+      // Uncomment one of these options:
+      
+      // Option 1: Free TURN (limited, but good for testing)
+      // {
+      //   urls: "turn:openrelay.metered.ca:80",
+      //   username: "openrelayproject",
+      //   credential: "openrelayproject"
+      // },
+      
+      // Option 2: Twilio TURN (paid, very reliable)
+      // {
+      //   urls: "turn:global.turn.twilio.com:3478?transport=udp",
+      //   username: "your-twilio-username",
+      //   credential: "your-twilio-credential"
+      // },
+      
+      // Option 3: Your own TURN server
+      // {
+      //   urls: "turn:your-server.com:3478",
+      //   username: "your-username", 
+      //   credential: "your-password"
+      // }
+    ];
+
+    const $ = id => document.getElementById(id);
+    const registerBtn = $("registerBtn");
+    const refreshBtn = $("refreshBtn");
+    const callBtn = $("callBtn");
+    const hangupBtn = $("hangupBtn");
+    const clientList = $("clientList");
+
+    registerBtn.onclick = async () => {
+      myClientId = $("clientId").value.trim();
+      if (!myClientId) { alert("Enter your client ID"); return; }
+
+      try {
+        const response = await fetch(`${serverUrl}/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ client_id: myClientId })
+        });
+        
+        if (response.ok) {
+          log("Registered successfully as", myClientId);
+          registerBtn.disabled = true;
+          refreshBtn.disabled = false;
+          $("clientId").disabled = true;
+          
+          // Start polling for messages
+          startPolling();
+          
+          // Load available clients
+          await refreshClients();
+        } else {
+          const error = await response.json();
+          alert("Registration failed: " + error.error);
+        }
+      } catch (err) {
+        alert("Connection error: " + err.message);
+      }
+    };
+
+    refreshBtn.onclick = refreshClients;
+
+    callBtn.onclick = async () => {
+      const targetClient = clientList.value;
+      if (!targetClient) { alert("Select a client to call"); return; }
+
+      await initiateCall(targetClient);
+    };
+
+    hangupBtn.onclick = async () => {
+      await endCall();
+    };
+
+    async function refreshClients() {
+      try {
+        const response = await fetch(`${serverUrl}/clients`);
+        const data = await response.json();
+        
+        log("DEBUG: Full client list from server:", JSON.stringify(data.clients));
+        log("DEBUG: My client ID:", myClientId);
+        
+        clientList.innerHTML = '<option value="">Select client to call...</option>';
+        
+        const otherClients = data.clients.filter(c => c !== myClientId);
+        log("DEBUG: Other clients after filtering:", JSON.stringify(otherClients));
+        
+        otherClients.forEach(client => {
+          const option = document.createElement('option');
+          option.value = client;
+          option.textContent = client;
+          clientList.appendChild(option);
+          log("DEBUG: Added option for client:", client);
+        });
+        
+        callBtn.disabled = otherClients.length === 0;
+        clientList.disabled = otherClients.length === 0;
+        
+        log("Available clients:", otherClients.join(', ') || 'none');
+      } catch (err) {
+        log("Error refreshing clients:", err.message);
+        console.error("Refresh clients error:", err);
+      }
+    }
+
+    async function initiateCall(targetClient) {
+      await ensurePC();
+      currentCall = { otherClient: targetClient, isInitiator: true };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      
+      try {
+        const response = await fetch(`${serverUrl}/call`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            caller_id: myClientId,
+            callee_id: targetClient,
+            offer: offer
+          })
+        });
+        
+        if (response.ok) {
+          log("Call initiated to", targetClient);
+          callBtn.disabled = true;
+          hangupBtn.disabled = false;
+        } else {
+          const error = await response.json();
+          alert("Call failed: " + error.error);
+          cleanup();
+        }
+      } catch (err) {
+        alert("Call error: " + err.message);
+        cleanup();
+      }
+    }
+
+    async function endCall() {
+      if (currentCall) {
+        try {
+          await fetch(`${serverUrl}/hangup`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              client_id: myClientId,
+              other_client: currentCall.otherClient
+            })
+          });
+        } catch (err) {
+          log("Error sending hangup:", err.message);
+        }
+      }
+      
+      cleanup();
+      log("Call ended");
+    }
+
+    function startPolling() {
+      pollInterval = setInterval(async () => {
+        try {
+          const response = await fetch(`${serverUrl}/poll?client_id=${myClientId}`);
+          const data = await response.json();
+          
+          data.messages.forEach(handleMessage);
+        } catch (err) {
+          // Silent fail for polling errors
+        }
+      }, 1000); // Poll every second
+    }
+
+    async function handleMessage(msg) {
+      switch (msg.type) {
+        case "incoming_call":
+          if (currentCall) {
+            // Already in a call, reject
+            await fetch(`${serverUrl}/reject`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                caller_id: msg.caller_id,
+                callee_id: myClientId
+              })
+            });
+            return;
+          }
+          
+          const accept = confirm(`Incoming call from ${msg.caller_id}. Accept?`);
+          if (accept) {
+            await answerCall(msg.caller_id, msg.offer);
+          } else {
+            await fetch(`${serverUrl}/reject`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                caller_id: msg.caller_id,
+                callee_id: myClientId
+              })
+            });
+          }
+          break;
+
+        case "call_answered":
+          if (currentCall && currentCall.otherClient === msg.callee_id) {
+            await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+            log("Call answered by", msg.callee_id);
+          }
+          break;
+
+        case "call_rejected":
+          if (currentCall && currentCall.otherClient === msg.callee_id) {
+            log("Call rejected by", msg.callee_id);
+            cleanup();
+          }
+          break;
+
+        case "ice_candidate":
+          if (pc && currentCall && currentCall.otherClient === msg.from_client) {
+            try {
+              await pc.addIceCandidate(msg.candidate);
+            } catch (e) { log("ICE error:", e); }
+          }
+          break;
+
+        case "call_ended":
+          if (currentCall && currentCall.otherClient === msg.from_client) {
+            log("Call ended by", msg.from_client);
+          cleanup();
+          }
+          break;
+      }
+    }
+
+    async function answerCall(callerId, offer) {
+      await ensurePC();
+      currentCall = { otherClient: callerId, isInitiator: false };
+      
+      await pc.setRemoteDescription(new RTCSessionDescription(offer));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      
+      try {
+        const response = await fetch(`${serverUrl}/answer`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            caller_id: callerId,
+            callee_id: myClientId,
+            answer: answer
+          })
+        });
+        
+        if (response.ok) {
+          log("Answered call from", callerId);
+          callBtn.disabled = true;
+          hangupBtn.disabled = false;
+        }
+      } catch (err) {
+        log("Error answering call:", err.message);
+        cleanup();
+      }
+    }
+
+    async function ensurePC() {
+      if (pc) return;
+
+      // Get audio only
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      log("Local audio stream acquired");
+      $("audioStatus").textContent = "Audio Call Status: Microphone active";
+
+      pc = new RTCPeerConnection({ iceServers });
+
+      // Add local tracks
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+      // Remote audio track
+      pc.ontrack = (e) => {
+        const remoteAudio = new Audio();
+        remoteAudio.srcObject = e.streams[0];
+        remoteAudio.autoplay = true;
+        log("Remote audio stream received");
+        $("audioStatus").textContent = "Audio Call Status: Connected - Speaking with " + (currentCall ? currentCall.otherClient : "peer");
+      };
+
+      // ICE candidates -> signal
+      pc.onicecandidate = async (e) => {
+        if (e.candidate && currentCall) {
+          try {
+            await fetch(`${serverUrl}/ice-candidate`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                from_client: myClientId,
+                to_client: currentCall.otherClient,
+                candidate: e.candidate
+              })
+            });
+          } catch (err) {
+            log("Error sending ICE candidate:", err.message);
+          }
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        log("Connection state:", pc.connectionState);
+      };
+    }
+
+
+    function cleanup() {
+      if (pc) { try { pc.close(); } catch{} pc = null; }
+      if (localStream) {
+        localStream.getTracks().forEach(t => t.stop());
+        localStream = null;
+      }
+      
+      currentCall = null;
+      callBtn.disabled = false;
+      hangupBtn.disabled = true;
+      $("audioStatus").textContent = "Audio Call Status: Ready";
+      
+      // Refresh clients list after cleanup
+      if (myClientId) {
+        refreshClients();
+      }
+    }
+
+    // Cleanup when page is closed
+    window.addEventListener('beforeunload', () => {
+      if (pollInterval) {
+        clearInterval(pollInterval);
+      }
+    });
+  </script>
+</body>
+</html>
